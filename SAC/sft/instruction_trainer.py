@@ -123,7 +123,8 @@ def train(rank, args, world_size):
 
     # Instantiate the data loader
     dataset = get_dataset(task_config["task_type"], train_examples, training_config['batch_size_per_device'],
-                          add_query_ids=task_config.get("encoder_query", False))
+                          add_query_ids=task_config.get("encoder_query", False),
+                          multi_query_max=task_config.get("multi_query_max", 0), tokenizer=model.tokenizer)
 
     loader = DataLoader(dataset, batch_size=None)
 

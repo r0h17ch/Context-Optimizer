@@ -15,8 +15,17 @@ class LinearLoraLayer(nn.Module):
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         nn.init.zeros_(self.lora_B)
 
+    # Optional frozen alternate LoRA (coexistence training): plain tensors, not Parameters, so they
+    # are never trained or saved. When `use_alt` is set, the layer runs with the alternate weights.
+    alt_A = None
+    alt_B = None
+    use_alt = False
+
     def forward(self, x):
         result = F.linear(x, self.weight)
-        result += self.scale * (x @ self.lora_A @ self.lora_B)
+        if self.use_alt and self.alt_A is not None:
+            result += self.scale * (x @ self.alt_A @ self.alt_B)
+        else:
+            result += self.scale * (x @ self.lora_A @ self.lora_B)
         return result
 

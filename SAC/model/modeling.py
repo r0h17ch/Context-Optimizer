@@ -284,6 +284,47 @@ class CompressLLM(torch.nn.Module):
             start = x_1
         return torch.arange(start, end, step=ratio, device=self.device).unsqueeze(0)
 
+    def _ensure_frozen_base(self, path):
+        if getattr(self, "_cx_loaded", False): return
+        import random as _random
+        from model.lora import LinearLoraLayer
+        sd = torch.load(path, map_location="cpu")
+        n = 0
+        for name, mod in self.named_modules():
+            if isinstance(mod, LinearLoraLayer):
+                mod.alt_A = sd[name + ".lora_A"].to(mod.lora_A.device, mod.lora_A.dtype)
+                mod.alt_B = sd[name + ".lora_B"].to(mod.lora_B.device, mod.lora_B.dtype)
+                n += 1
+        assert n > 0 and 2 * n == sum(k.endswith((".lora_A", ".lora_B")) for k in sd), "frozen adapter mismatch"
+        self._alt_role_tokens = sd["role_tokens"].to(self.role_tokens.device, self.role_tokens.dtype)
+        self._cx_rng = _random.Random(4321)
+        self._cx_loaded = True
+        print(f"[coexist] frozen base adapter loaded ({n} LoRA layers) from {path}")
+
+    @torch.no_grad()
+    def _frozen_base_chunk(self, input_ids, c, total_length):
+        """One chunk compressed query-agnostically by the frozen base adapter (same math as compress)."""
+        from model.lora import LinearLoraLayer
+        lora = [m for m in self.modules() if isinstance(m, LinearLoraLayer)]
+        for m in lora: m.use_alt = True
+        try:
+            start_idx = c * self.chunk_size; end_idx = min((c + 1) * self.chunk_size, total_length)
+            emb = self.model.model.embed_tokens(input_ids[:, start_idx:end_idx])
+            bsz, seq_len, D = emb.size()
+            position_ids = torch.arange(start_idx + 1, end_idx + 1, device=emb.device).unsqueeze(0)
+            mem_pos = self.get_uniform_position_ids(x_1=start_idx + 1, x_n=end_idx + 1, ratio=self.compress_ratio)
+            m_sz = mem_pos.size(1)
+            enc = emb.clone()
+            mem_real_idx = mem_pos.squeeze(0) - 1 - start_idx
+            enc.index_add_(1, mem_real_idx, self._alt_role_tokens[:m_sz, :].unsqueeze(0).expand(bsz, m_sz, D))
+            mask = self.build_attention_mask_full_bidirectional(seq_len).unsqueeze(0).unsqueeze(1).to(emb.device).to(torch.bfloat16)
+            out = self.model(position_ids=position_ids, inputs_embeds=enc, output_hidden_states=True, attention_mask=mask)
+            hid = torch.stack([layer[:, mem_real_idx, :] for layer in out.hidden_states], dim=0)
+            kv = tuple((k[:, :, mem_real_idx, :], v[:, :, mem_real_idx, :]) for k, v in out.past_key_values)
+            return mem_pos, out.hidden_states[0][:, mem_real_idx], hid, kv, end_idx
+        finally:
+            for m in lora: m.use_alt = False
+
     def compress(self, inputs):
         bsz, total_length = inputs['input_ids'].size()
         ######################################应该不需要截断context##########################################
@@ -301,7 +342,26 @@ class CompressLLM(torch.nn.Module):
         encoder_hidden_states = None
         all_encoder_hidden_states = []
         all_trimmed_past_key_values = []
+        # Coexistence training: while training, each chunk of a multi-chunk example is, with
+        # probability `coexist_p`, compressed WITHOUT the question by a FROZEN query-agnostic adapter
+        # (`frozen_base_adapter`, e.g. plain SAC), exactly as cached anchors would be at refresh
+        # time. At least one chunk stays query-aware (trainable adapter), so every example trains it.
+        # Inactive at inference (no grad), so evaluation code paths are unchanged.
+        base_chunks = set()
+        cp = self.task_config.get("coexist_p", 0.0)
+        if cp > 0 and num_chunks > 1 and torch.is_grad_enabled() and inputs.get("query_ids") is not None:
+            self._ensure_frozen_base(self.task_config["frozen_base_adapter"])
+            base_chunks = {c for c in range(num_chunks) if self._cx_rng.random() < cp}
+            if len(base_chunks) == num_chunks:
+                base_chunks.discard(self._cx_rng.randrange(num_chunks))
         for chunk_idx in range(num_chunks):
+            if chunk_idx in base_chunks:
+                pieces = self._frozen_base_chunk(inputs['input_ids'], chunk_idx, total_length)
+                compress_token_ids = pieces[0] if compress_token_ids is None else torch.cat((compress_token_ids, pieces[0]), dim=1)
+                compress_token = pieces[1] if compress_token is None else torch.cat((compress_token, pieces[1]), dim=1)
+                all_encoder_hidden_states.append(pieces[2]); all_trimmed_past_key_values.append(pieces[3])
+                encoder_mem_size += pieces[0].size(1); end_idx = pieces[4]
+                continue
             # 片段token：0-509 -> 510-1019 -> 1020-1529 -> ...
             start_idx = chunk_idx * chunk_size
             end_idx = min((chunk_idx + 1) * chunk_size, total_length)
@@ -332,6 +392,17 @@ class CompressLLM(torch.nn.Module):
             # unchanged. Off unless `encoder_query` is set.
             query_len = 0
             query_ids = inputs.get("query_ids") if self.task_config.get("encoder_query", False) else None
+            # Chunk-level query dropout (refresh-aware training): while training, each chunk is
+            # independently compressed WITHOUT the question with probability `query_chunk_dropout`,
+            # so one adapter learns query-agnostic anchors, query-aware anchors, and mixtures of
+            # the two. Inactive at inference (no grad), so evaluation code paths are unchanged.
+            qd = self.task_config.get("query_chunk_dropout", 0.0)
+            if query_ids is not None and qd > 0 and torch.is_grad_enabled():
+                if not hasattr(self, "_qd_rng"):
+                    import random as _random
+                    self._qd_rng = _random.Random(4321)
+                if self._qd_rng.random() < qd:
+                    query_ids = None
             if query_ids is not None:
                 query_embeds = self.model.model.embed_tokens(query_ids)
                 query_len = query_embeds.size(1)
@@ -414,6 +485,11 @@ class CompressLLM(torch.nn.Module):
             next_position_ids = next_position_ids[:,-1:]+1
             generate_text.append(next_token_id.item())
             if next_token_id.item() == self.tokenizer.eos_token_id:
+                return generate_text
+            # opt-in (long-doc eval): stop at the first newline after non-blank text; the scorer
+            # keeps only the first line, so scores are unchanged and run-on generations are cut short
+            if getattr(self, "_stop_newline", False) and "\n" in self.tokenizer.decode(generate_text[-1:]) \
+                    and self.tokenizer.decode(generate_text).strip():
                 return generate_text
         return generate_text
 

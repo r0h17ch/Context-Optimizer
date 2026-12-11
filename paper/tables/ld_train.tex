@@ -1,0 +1,24 @@
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{$N{=}4$} & \multicolumn{2}{c}{$N{=}8$} & \multicolumn{2}{c}{$N{=}16$} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Method & F1 & Enc. & F1 & Enc. & F1 & Enc. \\
+\midrule
+\multicolumn{7}{l}{\textit{Chunk query dropout (one adapter)}} \\
+\quad no refresh & 32.5 & 0.82 & 27.6 & 1.17 & 23.3 & 2.00 \\
+\quad BM25 refresh, $k{=}2$ & 40.5 & 2.82 & 31.6 & 3.17 & 27.2 & 4.00 \\
+\quad retrieve BM25 top-2 & 40.3 & 2.00 & 30.9 & 2.00 & 31.4 & 2.00 \\
+\quad all chunks & 41.3 & 4.00 & 32.9 & 8.00 & 28.2 & 16.00 \\
+\midrule
+\multicolumn{7}{l}{\textit{Coexistence training (frozen SAC)}} \\
+\quad BM25 refresh, $k{=}2$ & 42.4 & 2.82 & 32.8 & 3.17 & 25.6 & 4.00 \\
+\quad retrieve BM25 top-2 & 45.4 & 2.00 & 39.0 & 2.00 & 37.8 & 2.00 \\
+\quad all chunks & 44.9 & 4.00 & 37.3 & 8.00 & 35.0 & 16.00 \\
+\midrule
+\multicolumn{7}{l}{\textit{Multi-question training (single question)}} \\
+\quad retrieve BM25 top-1 & -- & -- & 33.9 & 1.00 & -- & -- \\
+\quad retrieve BM25 top-2 & -- & -- & 39.8 & 2.00 & -- & -- \\
+\quad retrieve BM25 top-4 & -- & -- & 40.2 & 4.00 & -- & -- \\
+\quad all chunks & -- & -- & 39.1 & 8.00 & -- & -- \\
+\bottomrule
+\end{tabular}

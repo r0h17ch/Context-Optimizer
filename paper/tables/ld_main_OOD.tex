@@ -1,0 +1,37 @@
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{$N{=}4$} & \multicolumn{2}{c}{$N{=}8$} & \multicolumn{2}{c}{$N{=}16$} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Method & F1 & Enc. & F1 & Enc. & F1 & Enc. \\
+\midrule
+\multicolumn{7}{l}{\textit{Compress once (query-agnostic SAC)}} \\
+\quad SAC, no refresh & 32.9 & 0.76 & 24.1 & 1.10 & 20.0 & 2.00 \\
+\midrule
+\multicolumn{7}{l}{\textit{Partial refresh (SAC cache + $k$ query-aware chunks)}} \\
+\quad random, $k{=}2$ & 37.1 & 2.76 & 25.7 & 3.10 & 20.7 & 4.00 \\
+\quad oracle, $k{=}1$ & 37.6 & 1.76 & 27.7 & 2.10 & 23.0 & 3.00 \\
+\quad BM25, $k{=}1$ & 36.2 & 1.76 & 27.9 & 2.10 & 24.0 & 3.00 \\
+\quad BM25, $k{=}2$ & 39.1 & 2.76 & 28.8 & 3.10 & 24.7 & 4.00 \\
+\quad BM25, $k{=}4$ & 41.9 & 4.76 & 30.1 & 5.10 & 25.2 & 6.00 \\
+\midrule
+\multicolumn{7}{l}{\textit{Retrieve, then compress query-aware}} \\
+\quad BM25 top-1 & 37.3 & 1.00 & 30.2 & 1.00 & 30.0 & 1.00 \\
+\quad BM25 top-2 & 42.9 & 2.00 & 35.4 & 2.00 & 32.1 & 2.00 \\
+\quad BM25 top-4 & 41.6 & 4.00 & 35.5 & 4.00 & 34.5 & 4.00 \\
+\midrule
+\multicolumn{7}{l}{\textit{Question-batched, training-free (SAC-Q)}} \\
+\quad all chunks, all questions & -- & -- & 28.2$^\dagger$ & 1.10 & -- & -- \\
+\quad routed, BM25 top-1 & -- & -- & 30.9$^\dagger$ & 0.73 & -- & -- \\
+\quad routed, BM25 top-2 & -- & -- & 33.6$^\dagger$ & 0.99 & -- & -- \\
+\quad routed, BM25 top-4 & -- & -- & 32.0$^\dagger$ & 1.08 & -- & -- \\
+\midrule
+\multicolumn{7}{l}{\textit{Question-batched, multi-question trained (ours)}} \\
+\quad all chunks, all questions & -- & -- & 31.0 & 1.10 & -- & -- \\
+\quad routed, BM25 top-1 & -- & -- & 30.3 & 0.73 & -- & -- \\
+\quad routed, BM25 top-2 & -- & -- & 33.0 & 0.99 & -- & -- \\
+\quad routed, BM25 top-4 & -- & -- & 32.4 & 1.08 & -- & -- \\
+\midrule
+\multicolumn{7}{l}{\textit{Query-aware everywhere (SAC-Q)}} \\
+\quad all chunks ($k{=}N$) & 41.6 & 4.00 & 34.1 & 8.00 & 30.7 & 16.00 \\
+\bottomrule
+\end{tabular}

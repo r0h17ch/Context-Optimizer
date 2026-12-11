@@ -1,0 +1,39 @@
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{$N{=}4$} & \multicolumn{2}{c}{$N{=}8$} & \multicolumn{2}{c}{$N{=}16$} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Method & F1 & Enc. & F1 & Enc. & F1 & Enc. \\
+\midrule
+\multicolumn{7}{l}{\textit{Compress once (query-agnostic SAC)}} \\
+\quad SAC, no refresh & 32.8 & 0.51 & 25.5 & 1.00 & 22.8 & 2.00 \\
+\midrule
+\multicolumn{7}{l}{\textit{Partial refresh (SAC cache + $k$ query-aware chunks)}} \\
+\quad random, $k{=}2$ & 40.4 & 2.51 & 28.7 & 3.00 & 23.9 & 4.00 \\
+\quad oracle, $k{=}1$ & 45.1 & 1.51 & 34.6 & 2.00 & 28.5 & 3.00 \\
+\quad BM25, $k{=}1$ & 45.7 & 1.51 & 34.1 & 2.00 & 29.0 & 3.00 \\
+\quad BM25, $k{=}2$ & 47.1 & 2.51 & 36.9 & 3.00 & 29.6 & 4.00 \\
+\quad BM25, $k{=}4$ & 50.9 & 4.51 & 40.0 & 5.00 & 30.9 & 6.00 \\
+\quad BM25 $k{=}2$, keep 1 more SAC chunk, drop rest & 48.5 & 2.51 & 39.3 & 3.00 & 37.2 & 4.00 \\
+\quad BM25 $k{=}2$, keep 2 more SAC chunks, drop rest & 47.1 & 2.51 & 40.3 & 3.00 & 34.8 & 4.00 \\
+\midrule
+\multicolumn{7}{l}{\textit{Retrieve, then compress query-aware}} \\
+\quad BM25 top-1 & 42.0 & 1.00 & 34.4 & 1.00 & 34.2 & 1.00 \\
+\quad BM25 top-2 & 49.0 & 2.00 & 39.8 & 2.00 & 38.5 & 2.00 \\
+\quad BM25 top-4 & 51.0 & 4.00 & 45.4 & 4.00 & 41.1 & 4.00 \\
+\midrule
+\multicolumn{7}{l}{\textit{Question-batched, training-free (SAC-Q)}} \\
+\quad all chunks, all questions & 34.4 & 0.51 & 29.2 & 1.00 & 28.4 & 2.00 \\
+\quad routed, BM25 top-1 & 36.3 & 0.48 & 31.4 & 0.70 & 32.3 & 0.77 \\
+\quad routed, BM25 top-2 & 37.9 & 0.50 & 33.1 & 0.90 & 34.4 & 1.32 \\
+\quad routed, BM25 top-4 & 34.4 & 0.51 & 35.1 & 0.99 & 34.0 & 1.79 \\
+\midrule
+\multicolumn{7}{l}{\textit{Question-batched, multi-question trained (ours)}} \\
+\quad all chunks, all questions & 41.7 & 0.51 & 35.9 & 1.00 & 29.7 & 2.00 \\
+\quad routed, BM25 top-1 & 37.7 & 0.48 & 30.5 & 0.70 & 30.2 & 0.77 \\
+\quad routed, BM25 top-2 & 41.3 & 0.50 & 33.1 & 0.90 & 35.1 & 1.32 \\
+\quad routed, BM25 top-4 & 41.7 & 0.51 & 36.7 & 0.99 & 39.9 & 1.79 \\
+\midrule
+\multicolumn{7}{l}{\textit{Query-aware everywhere (SAC-Q)}} \\
+\quad all chunks ($k{=}N$) & 51.0 & 4.00 & 43.9 & 8.00 & 36.8 & 16.00 \\
+\bottomrule
+\end{tabular}

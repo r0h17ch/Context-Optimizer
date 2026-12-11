@@ -1,0 +1,392 @@
+\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\newcommand{\tbd}[1]{\textcolor{red}{[#1]}}
+\newcommand{\sac}{\textsc{SAC}}
+\newcommand{\sacq}{\textsc{SAC-Q}}
+
+\title{Compress Once, Ask Many? Batching Questions Beats\\ Reusing Soft Context Compression}
+
+\author{Anonymous submission}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Soft context compressors such as \sac{} turn each chunk of a long context into a few continuous ``anchor'' vectors.
+If the compressor never sees the question, a document can be compressed once and reused for every question about it; if it sees the question, accuracy improves but the document must be re-compressed per question.
+We measure this trade-off with a 1B-parameter compressor on two multi-question long-document benchmarks, one built from unrelated MRQA passages and one from consecutive paragraphs of Wikipedia articles.
+Seeing the question is worth $+8$--$9$ F1 on MRQA and $+11$--$18$ F1 on 4--16-chunk documents.
+We then test ways to keep reuse and recover that gap: refreshing the $k$ most relevant chunks with the question, two training schemes that teach the compressor to mix reused and refreshed anchors, and \emph{question-batched compression}, which compresses each chunk once together with all questions routed to it.
+Refresh with a BM25 selector is as good as an oracle selector and recovers about 60\% of the gap, but a plain baseline, retrieving the top-$k$ chunks and compressing only those with the question, is as accurate or more accurate at lower cost on both benchmarks, for all document lengths and both training runs; at 16 chunks, retrieving two chunks even beats compressing all sixteen with the question.
+Neither training scheme changes this ranking.
+We therefore amortise the \emph{query-aware} compressor instead: question-batched compression encodes each chunk once together with all of the document's questions. Training the compressor with 1--8 questions per pass halves the interference between questions, and the resulting system beats compress-once by $6$--$11$ F1 at the same cost in every setting; on 4-chunk documents it matches top-1 retrieval at half its cost.
+We also show that dropping context makes the decoder run on past its answer, which silently penalises retrieval-style methods unless answers are truncated consistently.
+We release code, benchmarks and all generations.
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+
+Soft context compression replaces a long token sequence with a short sequence of learned vectors that a decoder reads in place of the text \citep{mu2023gist,chevalier2023autocompressors,ge2024icae,li2024500x,cheng2024xrag}.
+The recent \sac{} compressor \citep{liu2026sac} places anchor tokens inside each 510-token chunk, lets them absorb the chunk through bidirectional attention, and reaches 15$\times$ compression with strong QA accuracy.
+Because \sac{} compresses chunks independently and without the question, a compressed document behaves like a KV cache: it can be computed once and reused for any number of questions.
+
+Reuse has a price.
+A compressor that also sees the question \citep[cf.][]{cao2024qgc,jiang2024longllmlingua} can spend its few anchors on what the question needs, but then nothing carries over to the next question.
+Whether compress-once is worth it depends on how large the accuracy gap is, how many questions a document receives, and whether cheaper ways to close the gap exist.
+None of these has been measured for anchor-based soft compression.
+
+We study this question with \sac{} on a single 16\,GB GPU and make four contributions:
+\begin{enumerate}
+\item \textbf{The gap.} Appending the question to each chunk in \sac{}'s encoder (\sacq{}) improves MRQA F1 by $+8$--$9$, replicated over two training-data orders. On two new multi-question long-document benchmarks, \emph{composite} documents of unrelated MRQA passages and \emph{natural} documents of consecutive Wikipedia paragraphs, the gap is $11$ and $14$--$18$ F1 (\S\ref{sec:gap}).
+\item \textbf{Partial refresh} re-compresses only $k$ chunks with the question and reuses the cached anchors elsewhere. A BM25 selector is as good as an oracle and refresh recovers about 60\% of the gap for $k{=}2$, but the gain varies by a factor of two between training runs (\S\ref{sec:refresh}).
+\item \textbf{Retrieve-then-compress dominates.} Keeping only the top-$k$ chunks, compressed with the question, is cheaper than refresh and at least as accurate on both benchmarks, at all lengths and for both runs, and beats compress-once at compress-once's own budget. Reused anchors are useful only when nothing better is available; next to query-aware anchors they hurt. Two training schemes for mixing anchor types (chunk-level query dropout and coexistence training against a frozen \sac{}) do not change the ranking (\S\ref{sec:retrieval}, \S\ref{sec:mix}).
+\item \textbf{Question-batched compression} amortises query-aware compression instead of query-agnostic compression: each chunk is compressed once with all questions routed to it. Out of the box, interference between questions costs up to 18 F1. Training the compressor with 1--8 questions per pass halves this interference at a cost of 1 MRQA F1. The trained batcher beats compress-once by $6.5$--$11$ F1 at equal cost on both benchmarks and all lengths, and on 4-chunk documents matches top-1 retrieval at half its cost (\S\ref{sec:qb}).
+\end{enumerate}
+A methodological note runs through the paper: when chunks are dropped, the 1B decoder often keeps generating after its answer, and scoring raw generations understates retrieval-style methods by up to 5.5 F1 (\S\ref{sec:runon}).
+For practitioners, our recommendation is simple: before building reuse machinery for soft compression, compare against retrieving a few chunks and compressing them with the question; if the questions arrive together and the budget is below one encoder pass per question, batch them into a compressor trained for multiple questions instead of reusing a query-agnostic compression.
+
+%=====================================================================
+\section{Related Work}
+
+\paragraph{Soft context compression.}
+Gist tokens \citep{mu2023gist}, AutoCompressors \citep{chevalier2023autocompressors}, ICAE \citep{ge2024icae}, 500xCompressor \citep{li2024500x} and xRAG \citep{cheng2024xrag} compress context into continuous vectors read by a (usually frozen) decoder.
+\sac{} \citep{liu2026sac} replaces autoencoding pre-training with contextual anchor tokens and compresses each chunk independently, which is what makes per-chunk refresh and retrieval possible.
+These methods are evaluated with one question per context; we study many questions per document.
+
+\paragraph{Query-aware compression.}
+LLMLingua \citep{jiang2023llmlingua}, LongLLMLingua \citep{jiang2024longllmlingua}, RECOMP \citep{xu2024recomp} and the query-guided soft compressor QGC \citep{cao2024qgc} condition compression on the question and show that it helps.
+Our \sacq{} is the simplest such variant for \sac{}; we take its gain as given and ask how to obtain it without giving up reuse.
+
+\paragraph{KV-cache reuse and eviction.}
+SnapKV \citep{li2024snapkv}, H2O \citep{zhang2023h2o} and StreamingLLM \citep{xiao2024streamingllm} keep part of the KV cache; KVzip \citep{kim2025kvzip} targets query-agnostic reuse, and whether the query is visible during eviction changes method rankings \citep{queryvisibility2026}.
+CacheBlend \citep{yao2025cacheblend} reuses per-chunk KV caches and recomputes a few tokens to restore cross-chunk attention, and follow-ups choose what to recompute with the query \citep{qcfuse2026,relaxkv2026}, learn it \citep{cacheweave2026} or budget it \citep{cacherepair2026}.
+Partial refresh is the soft-compression analogue of these methods, but it recomputes \emph{learned compressed} representations to add question conditioning, not exact KV entries.
+Like us, these works face a retrieval-only alternative; our results suggest it should be a standard baseline.
+
+\paragraph{Batching and distraction.}
+Batch prompting \citep{cheng2023batch} answers several questions in one LLM call to amortise the prompt; question-batched compression amortises a query-aware \emph{encoder} pass instead and still decodes each question separately.
+That small models are hurt by irrelevant context \citep{shi2023distracted,liu2024lost} is consistent with our finding that fewer anchors often beat more.
+
+%=====================================================================
+\section{Setup}
+\label{sec:setup}
+
+\paragraph{Compressor.}
+We follow \sac{} \citep{liu2026sac}: the encoder is Llama-3.2-1B \citep{grattafiori2024llama3} with LoRA \citep{hu2022lora} (rank 128 on query and value projections), the decoder is the same model frozen, and each 510-token chunk is compressed independently into 34 anchors (15$\times$).
+From the released 15$\times$ pre-trained checkpoint we fine-tune on MRQA \citep{fisch2019mrqa} for 5{,}000 steps of batch 16 (80k examples, up to 4 chunks, learning rate $5{\times}10^{-5}$).
+\sacq{} is identical except that the question is appended after each chunk in the encoder; anchors are taken only from chunk positions, so the question never reaches the decoder through the anchors and the compression ratio is unchanged.
+A trained adapter also contains a learned \texttt{[LM]} token that precedes the question in the decoder.
+Training uses a fixed initialisation and no shuffling, so we obtain a second independent run of each model by training on the next 80k MRQA examples (``data order 2'').
+
+\paragraph{Long-document benchmarks.}
+\emph{Composite} documents (MRQA-LongDoc) concatenate MRQA test passages of one subset until the document fills exactly $N\in\{4,8,16\}$ chunks; each included passage contributes its own question (at most 8 per document), 16 documents per subset and 12 subsets, giving 938/1{,}313/1{,}416 questions.
+A 10\% hash slice of the passages is held out for selector design.
+\emph{Natural} documents are non-overlapping windows of consecutive paragraphs of one SQuAD v1.1 development article \citep{rajpurkar2016squad} that fill exactly $N$ chunks, with one question per sampled paragraph (at most 8), giving 158/62/17 documents and 1{,}249/496/136 questions.
+These articles are disjoint from the training data.
+In composite documents non-gold chunks are unrelated to the question; in natural documents every chunk is about the same topic.
+For every question we know which chunk(s) contain its paragraph.
+
+\paragraph{Cost.}
+All methods use the same frozen decoder and 34 anchors per kept chunk, so we count \emph{encoder chunk passes per question}.
+For a document with $N$ chunks and $Q$ questions, compress-once costs $N/Q$ per question, query-aware compression of every chunk costs $N$, refreshing $k$ chunks costs $N/Q+k$, and retrieving $k$ chunks costs $k$ (BM25 cost is negligible).
+
+\paragraph{Scoring.}
+SQuAD F1/EM against all gold answers, greedy decoding, 95\% paired bootstrap intervals over questions (1{,}000 resamples).
+Every method's answer is truncated to its first line (\S\ref{sec:runon}).
+A cached implementation splices per-chunk anchors; for every configuration we checked on 12 questions that it reproduces the original \sac{} code token for token.
+
+%=====================================================================
+\section{How Much Is the Question Worth?}
+\label{sec:gap}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrrrr}
+\toprule
+& \multicolumn{2}{c}{ID} & \multicolumn{2}{c}{OOD} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Adapter (data order) & F1 & EM & F1 & EM \\
+\midrule
+\sac{} (1) & 58.6 & 46.0 & 46.2 & 36.9 \\
+\sac{} (2) & 58.3 & 46.6 & 45.5 & 36.4 \\
+\sacq{} (1) & 67.8 & 54.3 & 53.9 & 43.6 \\
+\sacq{} (2) & 67.0 & 53.7 & 53.1 & 42.9 \\
+\midrule
+query dropout (1) & 64.4 & 51.3 & 50.7 & 40.7 \\
+coexistence (1) & 67.2 & 54.0 & 54.8 & 44.3 \\
+multi-question (1) & 66.7 & 53.6 & 53.9 & 43.6 \\
+\bottomrule
+\end{tabular}
+\caption{MRQA test (every 10th example; 5{,}822 ID, 964 OOD), question visible to the encoder for all but \sac{}. Seeing the question is worth $+8.7$--$9.2$ F1 ID and $+7.6$--$7.7$ OOD within each data order (95\% CIs exclude zero); the two data orders differ by less than 1 F1. Lower block: adapters of \S\ref{sec:mix} and \S\ref{sec:qb}.}
+\label{tab:mrqa}
+\end{table}
+
+Table~\ref{tab:mrqa} shows that query-aware compression is much better on MRQA and that the effect replicates across training runs.
+Most MRQA contexts fit in one chunk, so we turn to long documents.
+On both benchmarks the query-agnostic \sac{} degrades as documents grow, and \sacq{} on all chunks stays ahead at every length: by 11 F1 on composite documents and by 18/18/14 F1 at $N{=}4/8/16$ on natural ones (first and last rows of Tables~\ref{tab:sq} and~\ref{tab:ld}).
+Compress-once reuse therefore carries a large accuracy cost that does not vanish with length.
+
+%=====================================================================
+\section{Partial Query-Aware Refresh}
+\label{sec:refresh}
+
+\paragraph{Method.}
+Compress every chunk once with \sac{}. When a question arrives, select $k$ chunks, re-compress them with \sacq{}, splice their anchors in place of the cached ones, and decode with \sac{}'s \texttt{[LM]} token. Positions and chunk order are unchanged.
+
+\paragraph{Selectors.}
+We compare random chunks, an oracle (the chunk holding the answer paragraph), BM25 \citep{robertson2009bm25} between question and chunk text, and decoder attention (the mass the question places on each chunk's cached anchors).
+On the composite development slice ($N{=}8$), BM25 ranks the gold chunk first for 80\% of questions and in the top two for 92\%.
+Raw attention ranks it first only 25\% of the time (random: 19\%) because attention collapses onto the first chunk, an attention-sink effect \citep{xiao2024streamingllm}; subtracting the attention of a content-free question raises this to 64\%, still below BM25, which we use from here on.
+
+\begin{table*}[t]
+\centering\small
+\input{tables/sq_main_ALL}
+\caption{Natural documents (consecutive paragraphs of SQuAD development articles). F1 averaged over the two data orders ($^\dagger$: one order); Enc.\ = encoder chunk passes per question. Refresh keeps cached \sac{} anchors for all chunks (or, ``drop rest'', only for the next BM25 ranks) and re-compresses $k$ chunks with the question; retrieve-then-compress keeps only the retrieved chunks, compressed with the question.}
+\label{tab:sq}
+\end{table*}
+
+\paragraph{Results.}
+Refresh helps at every length on both benchmarks (Tables~\ref{tab:sq}, \ref{tab:ld}): refreshing the two BM25 chunks raises natural-document F1 from 25.5 to 36.9 at $N{=}8$, 62\% of the gap, for 3 instead of 8 encoder passes per question, and composite F1 from 28.8 to 35.1 (58\%).
+BM25 matches the oracle and random selection is far worse.
+However, the gain depends strongly on the training run: at $N{=}8$ on natural documents refreshing two chunks gains $+14.4$ F1 with the first pair of adapters and $+8.4$ with the second, although the two \sac{} adapters agree within 1.4 F1 and the two \sacq{} adapters within 2.8.
+Mixing two separately trained adapters' anchors is much less stable than using either alone.
+
+\paragraph{The gain is not only at the evidence.}
+If question-awareness mattered only at the answer chunk, the oracle with $k{=}1$ would recover the whole gap; on natural documents at $N{=}8$ it recovers 49\%.
+Conversely, on composite documents, refreshing every chunk \emph{except} the gold one recovers 22\% of the gap ($+2.7$ F1, CI $[+1.0,+4.6]$, $N{=}8$, order 1): query-aware anchors of distractor chunks help too, presumably by not encoding content that competes with the answer.
+
+%=====================================================================
+\section{Retrieve-then-Compress Dominates}
+\label{sec:retrieval}
+
+If distractor chunks are better off with query-aware anchors, perhaps they are better off with no anchors at all.
+Retrieve-then-compress keeps only the top-$k$ BM25 chunks in document order, compresses them with \sacq{}, discards the rest and needs no compress-once pass.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/pareto_sq_n8.pdf}
+\caption{F1 vs.\ encoder chunk passes per question on 8-chunk natural documents (log scale; data-order average). Retrieval (red) lies above refresh (blue) everywhere; question-batched compression (orange; light: training-free, dark: multi-question trained, \S\ref{sec:qb}) operates at or below the compress-once budget.}
+\label{fig:pareto}
+\end{figure}
+
+\paragraph{Retrieval wins at every budget.}
+Figure~\ref{fig:pareto} plots accuracy against cost.
+On natural documents at $N{=}8$, retrieving two chunks (39.8 F1, 2 passes) is better than refreshing the same two chunks (36.9, 3 passes): the difference is $+0.4$ F1 (CI $[-3.7,+4.2]$) with the first pair of adapters and $+5.5$ ($[+1.6,+9.9]$) with the second. Retrieving four chunks (45.4, 4 passes) matches query-aware compression of all eight (43.9, 8 passes; $-0.9$ $[-4.0,+2.1]$ and $+4.0$ $[+1.2,+7.3]$).
+The advantage grows with length (refresh vs.\ retrieval of two chunks at $N{=}16$: $+11.1$ $[+3.2,+19.1]$ and $+6.6$ $[-2.2,+15.3]$) and holds on composite documents ($N{=}8$, order 1: $+4.0$ $[+1.9,+6.2]$; Table~\ref{tab:ld}). Across both benchmarks, three lengths and two runs, refresh is significantly better than retrieving the same chunks in only one setting: $k{=}1$ on 4-chunk natural documents ($+4.3$ and $+3.0$ F1), where refresh costs 1.5 passes instead of 1 and the cached anchors of only three other chunks cheaply cover retrieval misses. For $k\geq2$, retrieval is never significantly worse.
+Retrieval also beats compress-once at compress-once's own budget: with eight questions per 8-chunk document both cost one pass per question, and retrieving one chunk scores 34.4 against 25.5.
+Compress-once only becomes cheaper when a document receives more questions than it has chunks.
+
+\paragraph{Fewer anchors beat more.}
+At $N{=}16$, retrieving two chunks beats compressing all sixteen with the question on both benchmarks (natural 38.5 vs.\ 36.8, composite 39.8 vs.\ 35.6), at one eighth of the cost.
+For a 1B decoder, anchors of irrelevant chunks act as distractors even when they are query-aware, in line with findings on uncompressed context \citep{shi2023distracted,liu2024lost}.
+
+\paragraph{Reused anchors help only as a fallback.}
+Three comparisons locate the role of the cached anchors.
+(i) Keeping only the top-2 chunks but with their \emph{cached} anchors is 0.3--1.2 F1 worse than keeping all cached anchors on composite documents at $N{=}4$ and $8$, where the other chunks still cover retrieval misses, but 4--5 F1 \emph{better} at $N{=}16$, where the distraction of 14 extra chunks outweighs that.
+(ii) With $k{=}1$, refresh and retrieval are close (natural $N{=}8$: 34.1 vs.\ 34.4), since the cached anchors cover the cases where BM25's first chunk misses the answer.
+(iii) Refreshing two chunks and keeping the cached anchors of only the next one or two BM25 ranks (``drop rest'') is better than refreshing two chunks and keeping all cached anchors (natural $N{=}8$: 40.3 vs.\ 36.9 at equal cost) and about as good as retrieving the same two chunks alone (39.8).
+Once the relevant chunks have query-aware anchors, the cached anchors of the remaining chunks only hurt.
+
+%=====================================================================
+\section{Can Training Make Mixed Anchors Work?}
+\label{sec:mix}
+
+A plausible cause of the interference is a train/test mismatch: neither adapter was trained to produce anchors that coexist with the other's, and the decoder never saw such mixtures.
+We try two fixes, both trained with the same data, schedule and initialisation as the data-order-1 adapters.
+
+\paragraph{Chunk-level query dropout.}
+One adapter sees the question for each chunk independently with probability 0.5, otherwise compresses the chunk without it, so a single adapter produces both anchor types and every multi-chunk example contains mixtures.
+
+\paragraph{Coexistence training.}
+A new \sacq{} adapter is trained next to the \emph{frozen} \sac{} adapter: each chunk of a multi-chunk example is compressed by the frozen \sac{} with probability 0.5 (at least one chunk stays query-aware), exactly as cached anchors appear at refresh time. Only the query-aware adapter and its \texttt{[LM]} token are trained, so the cached \sac{} anchors, and with them reuse, are unchanged.
+
+\begin{table}[t]
+\centering\small
+\resizebox{\columnwidth}{!}{\input{tables/sq_train}}
+\caption{Training for mixed anchors, natural documents (data order 1). ``own \texttt{[LM]}'': decode with the coexistence adapter's \texttt{[LM]} token, as in its training; otherwise \sac{}'s. Compare with Table~\ref{tab:sq}.}
+\label{tab:train}
+\end{table}
+
+\paragraph{Results.}
+Table~\ref{tab:train} shows that neither fix overturns retrieval.
+Query dropout makes refresh the best way to use \emph{its} adapter (natural $N{=}8$: refresh-2 30.4 vs.\ retrieve-2 24.5), which supports the mismatch hypothesis, but sharing one adapter between both modes costs 3.2--3.4 MRQA F1 (Table~\ref{tab:mrqa}) and 14 F1 on long documents, so all of its configurations are far below the two-adapter systems.
+Coexistence training keeps full \sacq{} quality on MRQA ($67.2$ ID, $54.8$ OOD) and retrieval with it is as good as with \sacq{} (40.0 vs.\ 39.6), yet refresh with it is \emph{worse} than with the independently trained \sacq{} (32.9 vs.\ 39.2), whichever \texttt{[LM]} token decodes it (32.1 with its own).
+Most MRQA training examples span one or two chunks, so the adapter rarely sees the long, mostly cached documents of test time; this mismatch remains.
+The ranking on composite documents is the same (Appendix~\ref{app:ld}).
+
+%=====================================================================
+\section{Question-Batched Compression}
+\label{sec:qb}
+
+The previous sections amortise \emph{query-agnostic} compression and pay for it in accuracy.
+Question-batched compression instead amortises \emph{query-aware} compression over the questions a document receives.
+For each question we take its BM25 top-$k$ chunks; each chunk is then compressed once by \sacq{} with all questions routed to it appended (one per line, in the \sacq{} template), and every question decodes over the anchors of its own top-$k$ chunks.
+Each chunk is compressed at most once per document, so the cost is at most $N/Q$ passes per question, the compress-once budget, and less when the routed chunks overlap.
+The variant ``all questions'' compresses every chunk once with all of the document's questions and decodes over all chunks.
+This requires the questions to be known together, as in batch extraction, form filling or exam-style reading comprehension, and the encoder input grows by the extra questions (about 15 tokens each).
+
+\paragraph{Training-free.}
+With the \sacq{} adapter as is (natural documents, $N{=}8$, order 1), routing with $k{=}4$ costs 0.99 passes per question and scores 35.1 F1, against 24.9 for compress-once at 1.0 passes and 35.2 for retrieving one chunk at 1.0.
+Batching all questions into every chunk barely helps (27.6).
+Interference between questions explains this: with the same routing and $k{=}2$, batching scores 32.1 while compressing each question's chunks separately scores 39.6.
+\sacq{} was trained with one question per chunk.
+
+\paragraph{Multi-question training.}
+We therefore train \sacq{} with 1--8 questions in the encoder query (uniformly sampled; the target at a random position; other questions from examples with the same context when available, otherwise random), while the decoder still answers only the target question.
+Everything else (data order 1, schedule, initialisation, 80k examples) is as for \sacq{}.
+The adapter loses little single-question quality on MRQA ($66.7$ vs.\ $67.8$ ID F1, $53.9$ vs.\ $53.9$ OOD; Table~\ref{tab:mrqa}).
+
+\begin{table}[t]
+\centering\small
+\resizebox{\columnwidth}{!}{\begin{tabular}{lrrrr}
+\toprule
+& all & \multicolumn{3}{c}{routed, BM25 top-$k$} \\
+\cmidrule(lr){3-5}
+Query-aware adapter & questions & $k{=}1$ & $k{=}2$ & $k{=}4$ \\
+\midrule
+\sacq{} (1) & $-17.7$ & $-3.0$ & $-7.5$ & $-9.3$ \\
+\sacq{} (2) & $-11.7$ & $-2.9$ & $-5.9$ & $-11.4$ \\
+multi-question (1) & $\mathbf{-5.3}$ & $\mathbf{-1.6}$ & $\mathbf{-3.8}$ & $\mathbf{-4.4}$ \\
+\bottomrule
+\end{tabular}}
+\caption{Interference: F1 of question-batched compression minus F1 of the \emph{same} adapter compressing the same chunks with each question alone (``all questions'' vs.\ all chunks query-aware; routed vs.\ retrieving the same top-$k$). Natural documents, $N{=}8$, 8 questions per document; all 95\% CIs exclude zero.}
+\label{tab:interf}
+\end{table}
+
+\paragraph{Training halves interference.}
+Table~\ref{tab:interf} isolates the cost of sharing an encoder pass: each batched configuration is compared with the same adapter compressing the same chunks with one question at a time, which costs up to $8\times$ more.
+Sharing a pass among all eight questions costs $11.7$--$17.7$ F1 without training and $5.3$ ($[-8.3,-2.2]$) after multi-question training; the routed variants shrink by about half as well.
+In absolute terms, batching all questions into every chunk improves from $27.6$ and $30.8$ F1 (the two \sacq{} runs) to $35.9$ ($+8.4$ $[+5.2,+11.8]$ and $+5.1$ $[+1.7,+8.5]$), and needs no retriever.
+Routing no longer helps the trained adapter (top-4 routing $36.7$ vs.\ all questions $35.9$; $+0.8$ $[-2.2,+3.9]$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/pareto_sq_n4.pdf}
+\caption{As Figure~\ref{fig:pareto}, 4-chunk natural documents (about 8 questions per document, so batching costs 0.5 passes per question). The trained batcher (dark orange, top left) matches top-1 retrieval at half its cost.}
+\label{fig:pareto4}
+\end{figure}
+
+\paragraph{The trained batcher is the best method below one pass per question.}
+Documents in our benchmarks receive about eight questions, so batching costs $N/8$ passes per question: half a pass at $N{=}4$, one at $N{=}8$ and two at $N{=}16$.
+Against compress-once, which has the same cost, the trained batcher with all questions wins in every setting: $+8.7$ and $+9.2$ F1 at $N{=}4$, $+11.1$ and $+9.7$ at $N{=}8$, $+7.3$ and $+6.5$ at $N{=}16$ (against the two \sac{} runs; all CIs exclude zero) and $+7.7$ on composite documents.
+At $N{=}4$ it reaches $41.7$ F1 at $0.51$ passes, statistically tied with top-1 retrieval at $1.0$ pass ($43.6$ and $40.5$; $-1.8$ $[-4.5,+1.0]$ and $+1.3$ $[-1.4,+4.1]$) and $8$ F1 above the training-free batcher (Figure~\ref{fig:pareto4}).
+At $N{=}8$ it ties top-1 retrieval at equal cost (natural: $+0.7$ $[-3.3,+4.7]$ and $+2.4$ $[-1.7,+6.6]$; composite: $+1.1$ $[-1.2,+3.7]$), and on composite documents routing to the top-4 chunks beats top-1 retrieval ($38.4$ vs.\ $35.0$ at $1.14$ vs.\ $1.0$ passes; $+3.4$ $[+1.2,+5.9]$).
+
+\paragraph{Above one pass, retrieval still wins.}
+Retrieving two chunks (two passes) beats every batched variant at $N{=}4$ and $8$ (e.g.\ $-3.6$ $[-7.4,+0.5]$ and $-4.1$ $[-8.7,-0.1]$ for all-question batching at $N{=}8$), and at $N{=}16$, where batching costs about as much as retrieval, the two are within noise on 136 questions.
+Part of the reduced interference is offset by a weaker single-question compressor on long documents: with one question at a time the multi-question adapter is $4.1$ F1 ($[-6.9,-1.4]$) below \sacq{} when all chunks are query-aware and $3.2$ ($[-6.6,-0.2]$) below when retrieving four ($N{=}8$), although it matches \sacq{} on MRQA's short contexts.
+A deployment would therefore keep both query-aware adapters, which share the frozen decoder and differ only in LoRA weights.
+The batching penalty after training is $7.2$ F1 at $N{=}4$, $5.3$ at $N{=}8$, $2.0$ ($[-8.1,+3.4]$) at $N{=}16$ and $2.9$ on composite documents, against $18.0$, $17.7$, $9.9$ and $10.1$ for \sacq{} (order 1).
+
+%=====================================================================
+\section{Dropping Context Makes the Decoder Run On}
+\label{sec:runon}
+
+Generations of methods that drop chunks frequently do not stop after the answer.
+On composite documents ($N{=}8$, order 1), 260 of 1{,}313 answers of top-1 retrieval exceed 30 words, against at most 3 for refresh, compress-once or full query-aware compression.
+Most are hallucinated continuations after a retrieval miss or a new ``\texttt{\#\#\# Question:}'' turn.
+Scoring raw generations therefore penalises exactly the methods that use less context: top-1 retrieval gains 3.8 F1 on composite $N{=}8$ and 5.5 F1 at $N{=}16$ from first-line truncation, top-2 retrieval 1.2--1.7, and refresh, compress-once and full compression change by at most 0.6.
+We truncate every method's answer to its first line; with raw scoring, our earlier drafts understated retrieval and overstated refresh at $k{=}1$.
+Comparisons that change how much context a small decoder sees should apply the same answer extraction to all methods.
+
+%=====================================================================
+\section{Discussion}
+
+\paragraph{When is compress-once worth it?}
+Rarely, on our evidence.
+Whenever a lexical retriever finds the evidence, retrieving a few chunks and compressing them with the question is cheaper than reusing a query-agnostic compression and at least as accurate, both on composite and on natural documents.
+Compress-once remains attractive when a document receives many more questions than it has chunks, when the compressed form must be computed before any question is known, or when retrieval is unreliable.
+If questions arrive together, there is a better way to amortise: batch them into a query-aware compressor trained for it. This keeps most of the benefit of seeing the question at the compress-once budget, and is the only method we tested that is useful below one encoder pass per question, the regime that motivated compress-once in the first place.
+
+\paragraph{Why does mixing fail?}
+Our diagnostics point to two causes: query-aware anchors of distractor chunks help but cached anchors of distractor chunks hurt once query-aware anchors are present, and a 1B decoder is distracted by additional anchors in general. Training on mixtures fixes the first only for an adapter that is weaker overall.
+
+%=====================================================================
+\section{Limitations}
+\label{sec:limits}
+
+\paragraph{Scale and data.}
+All models have 1B parameters, the compression ratio is fixed at 15$\times$, training uses only MRQA, and we have two training runs per main configuration and one for the training variants. Larger decoders may be less distracted by extra anchors and may favour refresh. Natural documents come only from Wikipedia (SQuAD), and the 16-chunk natural set is small (136 questions), so its intervals are wide.
+
+\paragraph{Retrieval.}
+BM25 works well because questions share words with their evidence; questions requiring aggregation over many chunks, or paraphrased questions, would favour keeping a representation of every chunk.
+
+\paragraph{No KV-eviction comparison.}
+We ran SnapKV, KVzip and other presses through NVIDIA kvpress at the same memory budget, but the frozen base Llama-3.2-1B that reads the cache reaches only about 14 F1 on our documents even without compression because it does not follow the QA format, so a comparison with fine-tuned compressors would be meaningless.
+
+\paragraph{Question batching.}
+It needs the questions of a document together, which fits batch extraction, form filling or exam-style reading, but not interactive use. The multi-question adapter is a single training run, and we did not tune the number of questions per training example.
+
+\paragraph{Cost model.}
+We count encoder chunk passes and do not measure wall-clock latency; question-batched compression also lengthens each encoder pass by the routed questions.
+
+%=====================================================================
+\bibliography{references}
+
+\appendix
+\section{Composite Documents}
+\label{app:ld}
+
+\begin{table*}[h]
+\centering\small
+\input{tables/ld_main_ALL}
+\caption{Composite documents (MRQA-LongDoc, all 12 subsets), as Table~\ref{tab:sq}.}
+\label{tab:ld}
+\end{table*}
+
+\begin{table}[h]
+\centering\small
+\resizebox{\columnwidth}{!}{\input{tables/ld_train}}
+\caption{Training for mixed anchors on composite documents (data order 1).}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figs/pareto_ld_n8.pdf}
+\caption{As Figure~\ref{fig:pareto}, composite documents.}
+\end{figure}
+
+\section{Multi-Chunk MRQA Refresh}
+\label{app:e1}
+Before building long documents we refreshed one chunk of multi-chunk MRQA examples (Table~\ref{tab:e1}). Choosing it by question--chunk word overlap recovers 72--80\% of the gap (oracle 85--86\%, random 37--60\%), but 74\% of these examples have two chunks, so refreshing one chunk already costs half of full re-compression.
+
+\begin{table}[h]
+\centering\small
+\resizebox{\columnwidth}{!}{\begin{tabular}{lrrr}
+\toprule
+Mode & \% recomputed & $\Delta$F1 vs.\ \sac{} & Gap rec. \\
+\midrule
+random, $k{=}1$ & 45 & $+1.7$ / $+2.5$ & 37 / 60\% \\
+overlap, $k{=}1$ & 45 & $+3.3$ / $+3.3$ & 72 / 80\% \\
+oracle, $k{=}1$ & 45 & $+4.0$ / $+3.5$ & 86 / 85\% \\
+overlap, $k{=}2$ & 90 & $+4.7$ / $+4.2$ & $\sim$100\% \\
+\bottomrule
+\end{tabular}}
+\caption{In-domain multi-chunk MRQA (data order 1 / 2); \sacq{}--\sac{} gap 4.6 / 4.2 F1.}
+\label{tab:e1}
+\end{table}
+
+\section{ID / OOD Breakdown (Composite)}
+\begin{table*}[h]
+\centering\small
+\input{tables/ld_main_ID}
+\caption{As Table~\ref{tab:ld}, in-domain subsets.}
+\end{table*}
+\begin{table*}[h]
+\centering\small
+\input{tables/ld_main_OOD}
+\caption{As Table~\ref{tab:ld}, out-of-domain subsets.}
+\end{table*}
+
+\end{document}

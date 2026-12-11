@@ -21,12 +21,46 @@ def derive_query_ids(example):
     return example["lm_targets"][:n_query]
 
 
+class MultiQuery:
+    """Multi-question encoder queries (question-batched compression training). Each training query becomes
+    "\n### Question:\n" + q_1 + "\n" + ... + "\n" + q_n + "\n### Answer:\n" with the TARGET question at a random
+    position among n ~ U{1..max_n} questions; the other questions come from examples sharing the same context when
+    available, otherwise from random examples. Exactly the template `longdoc_eval.qbtok` uses at test time."""
+    def __init__(self, examples, max_n, tokenizer_ids, seed=1234):
+        import random, hashlib
+        self.max_n, self.rng = max_n, random.Random(seed)
+        self.pre, self.suf, self.nl = tokenizer_ids
+        self.bare, by_ctx, self.ctx = [], {}, []
+        for i, ex in enumerate(examples):
+            q = derive_query_ids(ex).tolist()
+            assert q[:len(self.pre)] == self.pre and q[-len(self.suf):] == self.suf, "query template mismatch"
+            self.bare.append(q[len(self.pre):-len(self.suf)])
+            h = hashlib.md5(ex["input_ids"].numpy().tobytes()).hexdigest()
+            by_ctx.setdefault(h, []).append(i); self.ctx.append(h)
+        self.by_ctx = by_ctx
+        multi = sum(len(v) > 1 for v in by_ctx.values())
+        print(f"[multi_query] {len(examples)} examples, {len(by_ctx)} contexts ({multi} with >1 question), max_n={max_n}")
+
+    def __call__(self, i):
+        n = self.rng.randint(1, self.max_n)
+        same = [j for j in self.by_ctx[self.ctx[i]] if j != i]; self.rng.shuffle(same)
+        others = same[:n - 1]
+        while len(others) < n - 1:
+            j = self.rng.randrange(len(self.bare))
+            if j != i and j not in others: others.append(j)
+        qs = [self.bare[j] for j in others]; qs.insert(self.rng.randint(0, len(qs)), self.bare[i])
+        out = list(self.pre)
+        for k, q in enumerate(qs): out += (self.nl if k else []) + q
+        return torch.LongTensor(out + self.suf)
+
+
 class CompressDataset(IterableDataset):
-    def __init__(self, examples, batch_size, add_query_ids=False):
+    def __init__(self, examples, batch_size, add_query_ids=False, multi_query=None):
         super(CompressDataset).__init__()
         self.examples = examples
         self.batch_size = batch_size
         self.add_query_ids = add_query_ids
+        self.multi_query = multi_query
 
     def __iter__(self):
         keys = list(self.examples[0].keys())
@@ -35,11 +69,11 @@ class CompressDataset(IterableDataset):
         batch = {key: [] for key in keys}
         count = 0  # 初始化计数器
 
-        for example in self.examples:
+        for ex_i, example in enumerate(self.examples):
             for key, value in example.items():
                 batch[key].append(value)
             if self.add_query_ids:
-                batch["query_ids"].append(derive_query_ids(example))
+                batch["query_ids"].append(self.multi_query(ex_i) if self.multi_query else derive_query_ids(example))
 
             count += 1  # 更新计数器
 
@@ -53,8 +87,12 @@ class CompressDataset(IterableDataset):
                 count = 0  # 重置计数器
 
 
-def get_dataset(task_type, examples, batch_size, add_query_ids=False):
+def get_dataset(task_type, examples, batch_size, add_query_ids=False, multi_query_max=0, tokenizer=None):
     if task_type == "Compress":
-        return CompressDataset(examples, batch_size, add_query_ids=add_query_ids)
+        mq = None
+        if add_query_ids and multi_query_max > 1:
+            ids = lambda t: tokenizer(t, add_special_tokens=False)["input_ids"]
+            mq = MultiQuery(examples, multi_query_max, (ids("\n### Question:\n"), ids("\n### Answer:\n"), ids("\n")))
+        return CompressDataset(examples, batch_size, add_query_ids=add_query_ids, multi_query=mq)
 
     raise Exception("Don't exist [{task_type}] task.")

@@ -315,3 +315,163 @@ p=0.081; ledger vs 512 +33/−21 p=0.134; ledger vs none +26/−42 p=0.068; 4096
 - Running two jobs on one GPU makes runs diverge and slows both. One queue per machine.
 - Safety checks block `rm -rf` inside remote heredoc scripts and running downloaded install
   scripts as root; ask the user instead.
+
+## 7. SAC track (base paper from 2026-11-24)
+
+### 7.1 Seed-2 replicate of TGA (2026-11-25)
+Replicates use `data_offset=80000` (training examples 80000-160000; same init and schedule),
+because training has no shuffle and a fixed init, so a different seed would not change the run.
+r0_sac_s2 trained on M2, r3_tga_s2 on M1. Eval stride 10 (6,786 examples). Paired bootstrap with
+1,000 resamples.
+
+Standard SQuAD F1/EM (max over gold answers, `util/squad_rescore.py`):
+
+| run | ID F1 | ID EM | OOD F1 | OOD EM |
+|---|---|---|---|---|
+| r0_sac (SAC, order 1) | 58.64 | 46.02 | 46.18 | 36.93 |
+| r3_tga (TGA, order 1) | 67.82 | 54.29 | 53.86 | 43.59 |
+| r0_sac_s2 (SAC, order 2) | 58.29 | 46.56 | 45.53 | 36.43 |
+| r3_tga_s2 (TGA, order 2) | 66.95 | 53.70 | 53.10 | 42.88 |
+
+SAC's own metric (ROUGE-1 vs first gold), paired bootstrap:
+- r3_tga_s2 vs r0_sac_s2: ID +8.28 [+7.25, +9.32], OOD +6.68 [+4.08, +9.43], both significant;
+  at step 2500: ID +6.27, OOD +7.51, both significant.
+- Run-to-run noise: r0_sac_s2 vs r0_sac ID -0.34 (n.s.); r3_tga_s2 vs r3_tga ID -0.81 (p=0.05),
+  OOD n.s.
+
+**Verdict: the TGA gain replicates across two training-data orders** (about +8.3 to +9.2 ID and
++6.7 to +7.7 OOD). Run-to-run variation is under 1 F1, roughly a tenth of the effect.
+Remaining caveats: two data orders only, 1B model, 15x compression, stride-10 eval.
+
+### 7.2 Partial query-aware refresh pilot (E1, run 2026-11-25, both data orders)
+
+Setup: compress all chunks with the SAC adapter (query-agnostic), re-compress k chunks with the TGA adapter (question appended). 3184 multi-chunk stride-10 MRQA examples (74% have exactly 2 chunks). Scripts: `SAC/util/refresh_eval.py`, `SAC/util/refresh_score.py`, `SAC/scripts/queue_refresh.sh`.
+
+Sanity gate: PASS on both machines. k0 = original SAC generations 100% identical, kall = original TGA generations 100% identical.
+
+ID multi-chunk SQuAD F1 (order1 / order2). Gap = kall − k0 = 4.60 / 4.17 F1.
+
+| mode | % chunks recomputed | ΔF1 vs k0 | gap recovered |
+|---|---|---|---|
+| random1 | 45 | +1.69 / +2.51 | 37% / 60% |
+| overlap1 (question-word overlap) | 45 | +3.30 / +3.33 | 72% / 80% |
+| oracle1 (chunk with gold answer) | 45 | +3.97 / +3.54 | 86% / 85% |
+| overlap2 | 90 | +4.65 / +4.18 | ~100% |
+| kall with base [LM] token | 100 | +4.52 / +4.29 | ~100% |
+
+OOD (n=287, wide CIs): overlap1 recovers 83% / 51%; oracle1 92% / 80%.
+
+Paired bootstrap, all multi-chunk examples: overlap1 − random1 = +1.64 [+0.89, +2.49] / +0.84 [+0.02, +1.74]; oracle1 − overlap1 = +0.68 [+0.22, +1.15] / +0.40 [−0.13, +0.92].
+By chunk count: on 2-chunk examples (gap 5–6 F1), overlap1 recovers 70–75%. On 3+ chunk examples (n=834) the gap is only 2–3 F1, which is too small to read.
+
+Verdict:
+- Refreshing a single chunk recovers about 3/4 of the multi-chunk gap, and a simple overlap selector beats random and comes close to the oracle.
+- The [LM] token source does not matter.
+- BUT MRQA is a weak testbed: most multi-chunk examples have only 2 chunks, so refreshing 1 chunk still costs ~50% of the compute.
+- Most of TGA's overall +8–9 F1 comes from single-chunk examples (multi-chunk gap is only ~4.4).
+- Next: a long-document, multi-question testbed where k ≪ N.
+
+### 7.3 E2: MRQA-LongDoc partial refresh (run 2026-12-01/02, o1 = r0_sac+r3_tga on M2, o2 = seed-2 runs on M1)
+Benchmark: each doc = MRQA *test* passages of one subset concatenated to exactly N chunks of 510 tokens, one question per passage, ≤8 per doc,
+12 subsets × 16 docs (dev pool md5%10==0 excluded). Script `SAC/util/longdoc_eval.py`, scorer `longdoc_score.py`; verify gate 12/12 for every N.
+Encoder cost = chunk passes per question (compress-once amortised: N/Q + k).
+
+ALL split, F1 (o1 / o2):
+
+| N | k0 | bm25_1 | bm25_2 | bm25_4 | oracle1 | random2 | kall | gap |
+|---|---|---|---|---|---|---|---|---|
+| 4 | 36.22 / 35.71 | 43.08 / 40.76 | 46.14 / 42.68 | 48.51 / 45.80 | 43.65 / 41.60 | 41.66 / 40.35 | 48.48 / 45.62 | 12.25 / 9.91 |
+| 8 | 28.43 / 29.15 | 34.83 / 31.44 | 37.11 / 33.02 | 38.05 / 35.62 | 35.38 / 31.16 | 30.52 / 30.85 | 40.79 / 38.59 | 12.36 / 9.44 |
+| 16 | 24.27 / 24.23 | 29.74 / 26.06 | 31.47 / 26.36 | 32.15 / 27.94 | 29.07 / 25.43 | 25.91 / 25.47 | 36.83 / 34.36 | 12.56 / 10.13 |
+
+Diagnostics, o1, N=8 (ALL, n=1313; F1, enc/q):
+- allbutgold (refresh every chunk except the gold one) 31.18 (+2.74, 22% of gap) → the gain is mostly but not only at the evidence chunk.
+- ret_bm25_k = keep ONLY the top-k chunks, query-aware (no compress-once part): k=1 31.19 (1.0), **k=2 40.02 (2.0)**, **k=4 41.65 (4.0) > kall 40.79 (8.0)**.
+- ret_oracle1 31.46 < oracle1 35.38; retsac_bm25_2 (top-2, SAC anchors only) 25.60 < k0 28.43.
+- **Verdict: on this benchmark retrieval + query-aware compression dominates partial refresh at k≥2** (bm25_2 refresh 37.11 at 3.17 enc/q vs ret_bm25_2 40.02 at 2.0).
+  Query-agnostic anchors of the other chunks help when there are no query-aware anchors (retsac < k0) and at k=1 (they cover retriever misses),
+  but hurt when mixed with query-aware ones → distribution-shift hypothesis → r5_mix (chunk-level query dropout, p=0.5) tests it.
+  Caveat: composite docs of independent passages favour retrieval (distractors are truly irrelevant).
+
+### 7.4 r5_mix: one adapter, chunk-level query dropout p=0.5 (trained on M1, done 2026-12-02 22:38; LongDoc done 2026-12-03)
+LongDoc ALL F1, mix adapter (N=4 / 8 / 16): k0 32.54 / 27.56 / 22.12; bm25_2 refresh 40.52 / 31.61 / 26.16; ret_bm25_2 36.78 / 26.41 / 25.40;
+ret_bm25_4 41.25 / 32.55 / 30.53; kall 41.25 / 32.85 / 27.65.
+- With the mix adapter, refresh now BEATS retrieve-then-compress at k=2 (N=8: 31.61 vs 26.41) and recovers a larger share of the gap (92/76/73%). This supports the mismatch hypothesis.
+- BUT the mix adapter's query-aware mode is much weaker than the dedicated SAC-Q (N=8 kall 32.85 vs 40.79/38.59), and its no-question mode is slightly weaker than SAC (27.56 vs 28.43/29.15).
+  The best absolute system is still the two-adapter retrieve-then-compress (N=8 ret_bm25_2 40.0, o1).
+- MRQA (query-aware mode, SAC ROUGE metric): ID 0.586, OOD 0.473.
+- M2 was unreachable on 2026-12-07, so the o1 N=4/16 extras and o2 extras could not be collected.
+
+### 7.5 Fair answer post-processing (2026-12-08): dropping chunks causes run-on generations
+Modes that DROP chunks (ret_*, retsac_*) often do not stop: o1 N=8 ret_bm25_1 has 260/1313 answers >30 words
+(mostly parametric-memory hallucinations after a retrieval miss; some are "answer\n### Question: ..." run-ons).
+Refresh/k0/kall: ≤3 such answers. Scorer now keeps the FIRST LINE for every mode (`longdoc_score.first_line`);
+longdoc_eval stops generation at the first newline (`model._stop_newline`, identical scores, much faster).
+Effect (ALL F1, raw -> first line): o1 N=8 ret_bm25_1 31.2->35.0, ret_bm25_2 40.0->41.2; o1 N=16 ret_bm25_1 31.9->37.4,
+ret_bm25_2 39.4->41.1 (kall 36.8); refresh/k0/kall change ≤0.6. => On composite docs retrieval wins even more clearly;
+at N=16 retrieving 2 chunks beats query-aware compression of all 16 by ~4 F1 ("fewer anchors > more anchors" for the 1B decoder).
+
+### 7.6 Experiments launched 2026-12-08 ~11:10 IST
+- M2 `~/runs/chain_r6.sh`: train **r6_coex** = query-aware adapter trained NEXT TO FROZEN r0_sac anchors
+  (`coexist_p`=0.5 per chunk of multi-chunk examples, ≥1 chunk query-aware; frozen alt-LoRA in model/lora.py,
+  `_frozen_base_chunk` in modeling.py) -> natural docs sq_coex -> composite ld_coex (+ ret/hyb extras).
+- M1 `~/runs/chain_sq.sh`: **natural documents** = consecutive paragraphs of one SQuAD v1.1 dev article
+  (`--squad_articles`, md5 3e85deb5...), N=8,16,4, max 8 q/doc, for sq_o1, sq_o2, sq_mix; then hyb modes on ld_o2.
+- New mode **hyb{k}+{m}**: refresh BM25 top-k, keep cached SAC anchors for BM25 ranks k+1..k+m, drop the rest.
+
+### 7.7 Natural documents + coexistence results (2026-12-08 evening; first-line scoring)
+Natural docs (SQuAD v1.1 dev articles; N=8: 62 docs / 496 q; N=16: 17 / 136; N=4: 158 / 1249). Verify gate 12/12 on every run.
+ALL F1 at N=8, o1 / o2 (enc passes per q): k0 24.85 / 26.22 (1); bm25_2 refresh 39.21 / 34.59 (3); hyb2+2 41.01 / 39.64 (3);
+ret_bm25_2 39.55 / 40.07 (2); ret_bm25_4 44.38 / 46.51 (4); kall 45.24 / 42.47 (8).
+- Retrieve-then-compress still dominates refresh on NATURAL docs (so it is not an artifact of composite docs).
+  At equal cost, k0 (1 pass/q at Q=8) 24.9 vs ret_bm25_1 (1 pass/q) 35.2: even the compress-once cache loses at its own budget.
+- Hybrid (refresh + drop far chunks) beats plain refresh at the same cost (o2 N=8 +5.1), i.e. far SAC chunks hurt; hyb ≈ ret_bm25_2.
+- N=16: ret_bm25_2 41.75 / 35.16 > kall 37.41 / 36.13 — fewer anchors beat more for the 1B decoder.
+r6_coex (coexistence) trained fine: MRQA ROUGE ID 0.612 / (r3_tga 0.622, r0 0.544); bootstrap vs r0 +8.2 ID / +6.8 OOD.
+But on natural docs refresh with r6 is WORSE than with r3 (bm25_2 32.92 vs 39.21). Found an eval mismatch: refresh/hyb modes
+decode mixed anchors with SAC's [LM] token, but r6 was trained to decode mixtures with its own -> new `--mix_lm tga` flag;
+rerun = sq_coexlm (M1, N=8).
+New idea launched (M2, sq_qb_o1 N=8): **question-batched compression** (modes qball, qbret_bm25_k): each chunk is compressed
+ONCE per document by SAC-Q with all questions routed to it (BM25 top-k) appended; every question reuses those anchors.
+Encoder cost ≤ N/Q per question = the compress-once budget. Training-free (uses r3_tga). Rows carry `enc` = |union top-k|/Q.
+
+### 7.8 Results 2026-12-09 morning + r7 launch
+- sq_qb_o1 N=8 (training-free question batching, r3): qball 27.56 @1.0 enc/q; qbret_bm25_1/2/4 32.16 @0.70 / 32.06 @0.90 / 35.06 @0.99;
+  ret_bm25_1 35.20 @1.0, ret_bm25_2 39.55 @2. => ties retrieval at the compress-once budget; multi-question interference
+  (qbret_bm25_2 32.1 vs ret_bm25_2 39.6, same chunks). k0/kall reproduced on M2 exactly as on M1 (24.85/45.24).
+- sq_coexlm N=8 (r6 with its own [LM] token): bm25_2 32.12, hyb2+2 37.33 => [LM] mismatch was NOT the cause; coexistence fails.
+- ld_coex (composite) N=4/8/16: same picture (N=8 bm25_2 32.81 vs r3 37.18; ret_bm25_2 38.98).
+- sq_mix N=8/16: k0 21.3/21.1, bm25_2 30.4/27.3, ret_bm25_2 24.5/20.9, kall 31.0/27.4 (dropout adapter weak overall).
+- MRQA SQuAD F1 (ID/OOD): r5_mix 64.35/50.67, r6_coex 67.23/54.79 (r3 67.82/53.86, r0 58.64/46.18).
+- **r7_mq** launched on M2 2026-12-09 06:33 IST (`~/runs/chain_r7.sh`): SAC-Q trained with 1-8 questions in the encoder query
+  (`multi_query_max`=8, sft/instruction_dataloader.MultiQuery; same-context questions first, else random; target at random position;
+  80k ex, 7,225 contexts with >1 q). Chain then runs sq_qb_mq N=8, ld_qb_mq N=8, sq_qb_mq N=16, N=4.
+- M1 `~/runs/chain_qbx.sh` (alongside chain_sq): ld_qb_o1 N=8 (training-free qb on composite), sq_qb_o2 N=8 (replicate).
+- Paper rewritten (paper/main.tex, 7 pp): title "Compress Once, Ask Many? Reusing Soft Context Compression Across Questions Loses
+  to Retrieval"; natural docs = main table; composite in appendix; training fixes = negative; question batching = §8 (r7 pending \tbd).
+
+### 7.9 r7_mq results (2026-12-09 afternoon)
+- r7_mq MRQA SQuAD F1 (ID/OOD): 66.72/53.85 (r3 67.82/53.86) -> almost no single-question loss on MRQA.
+- sq_qb_mq N=8 (M2; base r0_sac, query-aware r7_mq): qball 35.94 (o1 27.56, o2 30.80: +8.4 [5.2,11.8], +5.1 [1.7,8.5]);
+  qbret_bm25_1/2/4 30.52/33.08/36.70; ret_bm25_1/2/4 32.16/36.90/41.14; kall 41.18.
+- Interference (batched minus same adapter alone): qball-kall o1 -17.7, o2 -11.7, mq -5.3 [-8.3,-2.2];
+  qbret_k-ret_k k=1/2/4: o1 -3.0/-7.5/-9.3, o2 -2.9/-5.9/-11.4, mq -1.6/-3.8/-4.4. => multi-question training halves interference.
+- BUT r7 is a weaker single-question long-doc compressor: kall -4.1 [-6.9,-1.4], ret_bm25_4 -3.2 [-6.6,-0.2] vs r3.
+  Net: trained qball ties ret_bm25_1 at 1 pass/q (+0.7 [-3.3,4.7] vs o1, +2.4 [-1.7,6.6] vs o2), below ret_bm25_2 (-3.6 n.s.).
+- ld_qb_o1 N=8 (training-free, composite): qball 30.69 (enc 1.17), qbret_bm25_2 37.76 (1.05), ret_bm25_1 35.03, ret_bm25_2 41.19.
+- sq_qb_o2 N=8: qball 30.80, qbret_bm25_4 35.13, ret_bm25_1 33.51.
+- Q/doc ~8 at every N, so at N=4 batching costs 0.5 pass/q (half of ret_bm25_1) -> the decisive test. Queued: M2 chain_r7
+  (ld_qb_mq N=8 -> sq_qb_mq N=16 -> N=4); M1 ~/runs/chain_qby.sh (sq_qb_o1 N=4,16; sq_qb_o2 N=4,16 training-free).
+
+### 7.10 Question batching across lengths (2026-12-09 evening) — final positive result
+All runs done (M2 chain_r7, M1 chain_qby). Docs md5 identical across o1/o2/mq at each N.
+F1 @ enc/q (natural; o1 / o2 / mq):
+- N=4: k0 33.0@0.51; ret1 43.6/40.5/40.0@1; ret2 50.9/47.0/45.7@2; qball 33.7/35.0/**41.7**@0.51; kall 51.7/50.3/48.9.
+- N=8: qball 27.6/30.8/**35.9**@1.0; ret1 35.2/33.5/32.2; ret2 39.6/40.1/36.9.
+- N=16 (136 q): qball 27.5/29.3/29.7@2.0; qbret4 34.7/33.4/39.9@1.79; ret2 41.8/35.2/36.1@2.
+- composite N=8: qball 30.7(o1)/36.1(mq)@1.17; qbret4 35.9/38.4@1.14; ret1 35.0/33.9; ret2 41.2/39.8.
+Key CIs: mq qball - k0 (same cost): N=4 +8.7/+9.2, N=8 +11.1/+9.7, N=16 +7.3/+6.5, ld +7.7 (all sig).
+N=4 mq qball - ret1: -1.8 [-4.5,1.0] (o1), +1.3 [-1.4,4.1] (o2) => ties top-1 retrieval at HALF the cost.
+ld mq qbret4 - o1 ret1 +3.4 [1.2,5.9]. ret2 still beats batching at N=4/8.
+Batching penalty (qball-kall) mq: -7.2/-5.3/-2.0/-2.9 vs o1 -18.0/-17.7/-9.9/-10.1.
+Paper retitled "Compress Once, Ask Many? Batching Questions Beats Reusing Soft Context Compression"; all \tbd filled.

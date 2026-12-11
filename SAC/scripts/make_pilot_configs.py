@@ -41,6 +41,13 @@ def run_specs(mass_matched_lambda):
             f"ablation: uniform KL at lambda={mass_matched_lambda:g} (matched KL mass)"),
         "r3_tga_fgd": (dict(FGD, encoder_query=True), "query-aware track: TGA + FGD"),
         "r3_tga": ({"encoder_query": True}, "query-aware track: TGA alone"),
+        "r5_mix": ({"encoder_query": True, "query_chunk_dropout": 0.5},
+                   "refresh-aware: TGA with chunk-level query dropout p=0.5 (one adapter, both modes)"),
+        "r6_coex": ({"encoder_query": True, "coexist_p": 0.5,
+                     "frozen_base_adapter": os.path.join(SAC_HOME, "experiment/r0_sac/output/instruction_adapter.pt")},
+                    "coexistence: TGA trained next to FROZEN SAC anchors (p=0.5 per chunk, >=1 query-aware chunk)"),
+        "r7_mq": ({"encoder_query": True, "multi_query_max": 8},
+                  "question-batched: TGA trained with 1-8 questions in the encoder query (target at random position)"),
         "r1a_uniform_lambda1": (
             {"distill_weight": 1.0, "distill_gate": "none"},
             "literature setting: uniform KL at lambda=1 (KV-Distill style)"),
